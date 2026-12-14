@@ -195,24 +195,28 @@ async def cam_cmd(
 @app.get("/watch", response_class=HTMLResponse)
 async def watch_page():
     return """<!DOCTYPE html><html><head><meta charset='utf-8'>
-<meta name='viewport' content='width=device-width,initial-scale=1'>
+<meta name='viewport' content='width=device-width,initial-scale=1,user-scalable=no'>
 <title>Suri Remote Camera</title>
 <style>
-body{margin:0;background:#0f172a;color:#f8fafc;font-family:sans-serif;text-align:center;padding:12px}
-h3{margin:6px 0 10px;color:#38bdf8}
-.card{max-width:460px;margin:0 auto 12px;background:#1e293b;padding:12px;border-radius:12px;border:1px solid #334155}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;background:#0f172a;color:#f8fafc;font-family:sans-serif;text-align:center;padding:10px}
+h3{margin:4px 0 8px;color:#38bdf8}
+.card{max-width:460px;margin:0 auto 10px;background:#1e293b;padding:12px;border-radius:12px;border:1px solid #334155}
 img{width:100%;max-width:460px;min-height:220px;object-fit:contain;border-radius:12px;border:2px solid #334155;background:#000}
-.pad{display:grid;grid-template-columns:repeat(3,86px);gap:8px;justify-content:center;margin:12px auto}
-.row{display:flex;gap:6px;justify-content:center;flex-wrap:wrap;margin:10px auto;max-width:460px}
-button{padding:11px 10px;font-size:14px;font-weight:bold;border:none;border-radius:10px;background:#2563eb;color:#fff;cursor:pointer}
-button:active{background:#1d4ed8}.stop{background:#dc2626}.head{background:#0d9488}.ui{background:#7c3aed}.wake{background:#059669}
+.pad{display:grid;grid-template-columns:repeat(3,88px);gap:8px;justify-content:center;margin:10px auto}
+.row{display:flex;gap:6px;justify-content:center;flex-wrap:wrap;margin:8px auto;max-width:460px}
+button{padding:12px 10px;font-size:14px;font-weight:bold;border:none;border-radius:10px;background:#2563eb;color:#fff;cursor:pointer;touch-action:none;user-select:none;-webkit-user-select:none}
+button:active,button.held{background:#1d4ed8;transform:scale(0.96)}
+.stop{background:#dc2626}.head{background:#0d9488}.ui{background:#7c3aed}.wake{background:#059669}
 input{padding:9px;border-radius:8px;border:1px solid #475569;background:#0f172a;color:#fff;width:150px;font-size:14px}
 #status{font-size:13px;color:#94a3b8;margin:6px 0}
+#topbar{display:none;max-width:460px;margin:0 auto 8px;justify-content:space-between;align-items:center;font-size:13px;color:#4ade80;background:#1e293b;padding:6px 10px;border-radius:8px}
 </style></head><body>
 <h3>SURI XEM TU XA</h3>
-<div class='card'>
+<div id='topbar'><span id='topinfo'>Dang xem...</span><button class='head' style='padding:5px 10px;font-size:12px' onclick='showLogin()'>Doi may</button></div>
+<div class='card' id='logincard'>
   <div class='row' style='margin:0'>
-    <input id='rid' placeholder='Ma Robot (vd: suri-xxxxxx)'/>
+    <input id='rid' placeholder='Ma Robot (vd: suri-4780b8)'/>
     <input id='rpin' type='password' placeholder='Ma PIN'/>
     <button class='head' onclick='connectCam()'>Ket Noi</button>
   </div>
@@ -221,13 +225,13 @@ input{padding:9px;border-radius:8px;border:1px solid #475569;background:#0f172a;
 <div id='panel' style='display:none'>
   <img id='cam' alt='Dang ket noi camera Suri...'/>
   <div class='pad'>
-    <button class='head' onclick="cmd('STRAFE_LEFT')">Ngang T</button>
-    <button onclick="cmd('FORWARD')">Tien</button>
-    <button class='head' onclick="cmd('STRAFE_RIGHT')">Ngang P</button>
-    <button onclick="cmd('LEFT')">Trai</button>
-    <button class='stop' onclick="cmd('STOP')">DUNG</button>
-    <button onclick="cmd('RIGHT')">Phai</button>
-    <div></div><button onclick="cmd('BACKWARD')">Lui</button><div></div>
+    <button class='head' onpointerdown="hold('STRAFE_LEFT',this)" onpointerup="rel(this)" onpointercancel="rel(this)" onpointerleave="rel(this)">Ngang T</button>
+    <button onpointerdown="hold('FORWARD',this)" onpointerup="rel(this)" onpointercancel="rel(this)" onpointerleave="rel(this)">Tien</button>
+    <button class='head' onpointerdown="hold('STRAFE_RIGHT',this)" onpointerup="rel(this)" onpointercancel="rel(this)" onpointerleave="rel(this)">Ngang P</button>
+    <button onpointerdown="hold('LEFT',this)" onpointerup="rel(this)" onpointercancel="rel(this)" onpointerleave="rel(this)">Trai</button>
+    <button class='stop' onclick="relAll()">DUNG</button>
+    <button onpointerdown="hold('RIGHT',this)" onpointerup="rel(this)" onpointercancel="rel(this)" onpointerleave="rel(this)">Phai</button>
+    <div></div><button onpointerdown="hold('BACKWARD',this)" onpointerup="rel(this)" onpointercancel="rel(this)" onpointerleave="rel(this)">Lui</button><div></div>
   </div>
   <div class='row'>
     <button class='head' onclick="cmd('HEAD_LEFT')">Dau Trai</button>
@@ -257,7 +261,8 @@ const p=new URLSearchParams(location.search);
 const ridEl=document.getElementById('rid'), rpinEl=document.getElementById('rpin'), stEl=document.getElementById('status'), cam=document.getElementById('cam');
 ridEl.value=p.get('id')||localStorage.getItem('suri_id')||'';
 rpinEl.value=p.get('pin')||localStorage.getItem('suri_pin')||'123456';
-let active=false, timer=null;
+let active=false, timer=null, heldCmd='';
+function showLogin(){document.getElementById('logincard').style.display='block';document.getElementById('topbar').style.display='none';}
 function connectCam(){
   const id=ridEl.value.trim(), pin=rpinEl.value.trim();
   if(!id||!pin){stEl.textContent='Vui long nhap du Ma Robot va PIN';return;}
@@ -271,12 +276,20 @@ function loadNext(){
   const id=encodeURIComponent(ridEl.value.trim()), pin=encodeURIComponent(rpinEl.value.trim());
   cam.src='/cam/frame?id='+id+'&pin='+pin+'&t='+Date.now();
 }
-cam.onload=()=>{stEl.textContent='Dang xem truc tiep ('+ridEl.value.trim()+')'; clearTimeout(timer); timer=setTimeout(loadNext,200);};
+cam.onload=()=>{
+  document.getElementById('logincard').style.display='none';
+  document.getElementById('topbar').style.display='flex';
+  document.getElementById('topinfo').textContent='Dang xem: '+ridEl.value.trim();
+  clearTimeout(timer); timer=setTimeout(loadNext,200);
+};
 cam.onerror=()=>{stEl.textContent='Dang cho Suri gui hinh (hoac sai PIN)...'; clearTimeout(timer); timer=setTimeout(loadNext,1200);};
 function cmd(c){
   const id=encodeURIComponent(ridEl.value.trim()), pin=encodeURIComponent(rpinEl.value.trim());
   fetch('/cam/cmd?id='+id+'&pin='+pin+'&c='+encodeURIComponent(c)).catch(()=>{});
 }
+function hold(c,el){if(heldCmd===c)return;heldCmd=c;if(el)el.classList.add('held');cmd(c);}
+function rel(el){if(el)el.classList.remove('held');if(heldCmd){heldCmd='';cmd('STOP');}}
+function relAll(){heldCmd='';document.querySelectorAll('.held').forEach(e=>e.classList.remove('held'));cmd('STOP');}
 function play(){
   const q=document.getElementById('song').value.trim(); if(!q)return;
   const id=encodeURIComponent(ridEl.value.trim()), pin=encodeURIComponent(rpinEl.value.trim());
