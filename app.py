@@ -190,7 +190,7 @@ async def cam_frame(id: str = Query(..., min_length=2), pin: str = Query(..., mi
     if dev["pin"] != pin.strip():
         raise HTTPException(status_code=403, detail="Sai ma PIN")
     dev["last_viewer_ts"] = time.time()
-    if not dev["frame"] or (time.time() - dev["frame_ts"] > 20.0):
+    if not dev["frame"] or (time.time() - dev["frame_ts"] > 180.0):
         raise HTTPException(status_code=503, detail="Dang cho khung hinh tu Suri...")
     return Response(
         content=dev["frame"],
