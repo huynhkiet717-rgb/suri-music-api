@@ -1,4 +1,5 @@
 import asyncio
+import secrets
 import subprocess
 import time
 from collections import deque
@@ -9,6 +10,32 @@ app = FastAPI(title="Suri Cloud API (Music + Remote Cam)")
 
 # In-memory registry per robot: device_id -> state
 REMOTE_DEVICES: dict[str, dict] = {}
+VOICE_CLIPS: dict[str, tuple[bytes, float]] = {}
+
+
+def convert_audio_to_mp3(raw_bytes: bytes) -> bytes:
+    cmd = [
+        "ffmpeg",
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-i",
+        "pipe:0",
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-b:a",
+        "64k",
+        "-f",
+        "mp3",
+        "pipe:1",
+    ]
+    res = subprocess.run(cmd, input=raw_bytes, capture_output=True, timeout=20)
+    if res.returncode == 0 and res.stdout:
+        return res.stdout
+    return b
 
 
 def get_or_create_device(device_id: str, pin: str) -> dict:
@@ -192,6 +219,41 @@ async def cam_cmd(
     return PlainTextResponse("OK")
 
 
+@app.post("/cam/talk")
+async def cam_talk(request: Request, id: str = Query(..., min_length=2), pin: str = Query(..., min_length=1)):
+    dev = REMOTE_DEVICES.get(id.strip())
+    if not dev:
+        raise HTTPException(status_code=404, detail="Robot chua online")
+    if dev["pin"] != pin.strip():
+        raise HTTPException(status_code=403, detail="Sai ma PIN")
+    raw = await request.body()
+    if not raw or len(raw) < 200:
+        raise HTTPException(status_code=400, detail="Am thanh qua ngan")
+    mp3 = await asyncio.to_thread(convert_audio_to_mp3, raw)
+    if not mp3:
+        raise HTTPException(status_code=500, detail="Loi xu ly am thanh")
+    now = time.time()
+    expired = [k for k, (_, ts) in VOICE_CLIPS.items() if now - ts > 120.0]
+    for k in expired:
+        VOICE_CLIPS.pop(k, None)
+    cid = secrets.token_hex(6)
+    VOICE_CLIPS[cid] = (mp3, now)
+    base = str(request.base_url).rstrip("/")
+    if ".onrender.com" in base and base.startswith("http://"):
+        base = "https://" + base[7:]
+    dev["last_viewer_ts"] = now
+    dev["cmds"].append(f"PLAY_VOICE&q={base}/cam/voice/{cid}")
+    return PlainTextResponse("OK")
+
+
+@app.get("/cam/voice/{cid}")
+async def cam_voice(cid: str):
+    item = VOICE_CLIPS.get(cid)
+    if not item:
+        raise HTTPException(status_code=404, detail="Het han")
+    return Response(content=item[0], media_type="audio/mpeg", headers={"Cache-Control": "no-store"})
+
+
 @app.get("/watch", response_class=HTMLResponse)
 async def watch_page():
     return """<!DOCTYPE html><html><head><meta charset='utf-8'>
@@ -205,7 +267,7 @@ h3{margin:4px 0 8px;color:#38bdf8}
 img{width:100%;max-width:460px;min-height:220px;object-fit:contain;border-radius:12px;border:2px solid #334155;background:#000}
 .pad{display:grid;grid-template-columns:repeat(3,88px);gap:8px;justify-content:center;margin:10px auto}
 .row{display:flex;gap:6px;justify-content:center;flex-wrap:wrap;margin:8px auto;max-width:460px}
-button{padding:12px 10px;font-size:14px;font-weight:bold;border:none;border-radius:10px;background:#2563eb;color:#fff;cursor:pointer;touch-action:none;user-select:none;-webkit-user-select:none}
+button{padding:12px 10px;font-size:14px;font-weight:bold;border:none;border-radius:10px;background:#2563eb;color:#fff;cursor:pointer;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
 button:active,button.held{background:#1d4ed8;transform:scale(0.96)}
 .stop{background:#dc2626}.head{background:#0d9488}.ui{background:#7c3aed}.wake{background:#059669}
 input{padding:9px;border-radius:8px;border:1px solid #475569;background:#0f172a;color:#fff;width:150px;font-size:14px}
@@ -251,6 +313,10 @@ input{padding:9px;border-radius:8px;border:1px solid #475569;background:#0f172a;
     <button class='stop' onclick="if(confirm('Cho Suri ngu dong tu xa?'))cmd('SLEEP_NOW')">Ngu Dong</button>
   </div>
   <div class='row'>
+    <button id='talkbtn' class='wake' style='width:100%;max-width:300px;padding:14px 12px;font-size:15px' onpointerdown='startTalk(this)' onpointerup='stopTalk(this)' onpointercancel='stopTalk(this)'>Giu de noi (Bo dam)</button>
+  </div>
+  <div id='talkst' style='font-size:12px;color:#94a3b8;margin-bottom:6px'></div>
+  <div class='row'>
     <input id='song' placeholder='Ten bai hat...'/>
     <button onclick='play()'>Phat Nhac</button>
     <button class='stop' onclick="cmd('STOP_MUSIC')">Tat Nhac</button>
@@ -261,6 +327,7 @@ const p=new URLSearchParams(location.search);
 const ridEl=document.getElementById('rid'), rpinEl=document.getElementById('rpin'), stEl=document.getElementById('status'), cam=document.getElementById('cam');
 ridEl.value=p.get('id')||localStorage.getItem('suri_id')||'';
 rpinEl.value=p.get('pin')||localStorage.getItem('suri_pin')||'123456';
+document.querySelectorAll('button').forEach(b=>b.addEventListener('contextmenu',e=>e.preventDefault()));
 let active=false, timer=null, heldCmd='';
 function showLogin(){document.getElementById('logincard').style.display='block';document.getElementById('topbar').style.display='none';}
 function connectCam(){
@@ -294,6 +361,43 @@ function play(){
   const q=document.getElementById('song').value.trim(); if(!q)return;
   const id=encodeURIComponent(ridEl.value.trim()), pin=encodeURIComponent(rpinEl.value.trim());
   fetch('/cam/cmd?id='+id+'&pin='+pin+'&c=PLAY_MUSIC&q='+encodeURIComponent(q)).catch(()=>{});
+}
+let micStream=null, rec=null, recChunks=[], recStart=0, talking=false;
+async function startTalk(el){
+  if(talking)return; talking=true;
+  const st=document.getElementById('talkst');
+  try{
+    if(!micStream) micStream=await navigator.mediaDevices.getUserMedia({audio:true});
+    if(!talking)return;
+    const mime=['audio/mp4','audio/webm;codecs=opus','audio/webm','audio/ogg'].find(t=>window.MediaRecorder&&MediaRecorder.isTypeSupported(t))||'';
+    rec=mime?new MediaRecorder(micStream,{mimeType:mime}):new MediaRecorder(micStream);
+    recChunks=[]; recStart=Date.now();
+    rec.ondataavailable=e=>{if(e.data&&e.data.size>0)recChunks.push(e.data);};
+    rec.onstop=async()=>{
+      const dur=Date.now()-recStart;
+      if(dur<250||recChunks.length===0){st.textContent='Giu lau hon 1 chut de noi nha!';return;}
+      const blob=new Blob(recChunks,{type:rec.mimeType||'audio/webm'});
+      st.textContent='Dang gui giong noi toi Suri...';
+      const id=encodeURIComponent(ridEl.value.trim()), pin=encodeURIComponent(rpinEl.value.trim());
+      try{
+        const r=await fetch('/cam/talk?id='+id+'&pin='+pin,{method:'POST',body:blob});
+        st.textContent=r.ok?'Da gui! Suri dang phat ra loa.':'Loi gui giong noi ('+r.status+')';
+      }catch(e){st.textContent='Mat ket noi khi gui giong noi';}
+    };
+    rec.start();
+    el.textContent='Dang ghi am... (Tha ra de gui)';
+    el.style.background='#dc2626';
+    st.textContent='Dang thu am giong cua ban...';
+  }catch(e){
+    talking=false;
+    st.textContent='Khong mo duoc Micro (hay cap quyen Mic cho trinh duyet)';
+  }
+}
+function stopTalk(el){
+  if(!talking)return; talking=false;
+  el.textContent='Giu de noi (Bo dam)';
+  el.style.background='#059669';
+  if(rec&&rec.state==='recording') rec.stop();
 }
 if(p.get('id')&&p.get('pin')) connectCam();
 </script></body></html>"""
