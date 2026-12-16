@@ -1,135 +1,133 @@
 import asyncio
-import secrets
+import os
+import shutil
 import subprocess
 import time
-from collections import deque
-from fastapi import FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
+import uuid
+from typing import Dict, List, Optional
+from urllib.parse import quote
 
-app = FastAPI(title="Suri Cloud API (Music + Remote Cam)")
+import uvicorn
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, PlainTextResponse, Response, StreamingResponse
 
-# In-memory registry per robot: device_id -> state
-REMOTE_DEVICES: dict[str, dict] = {}
-VOICE_CLIPS: dict[str, tuple[bytes, float]] = {}
+app = FastAPI(title="Suri Music & Remote Cam API")
 
-
-def convert_audio_to_mp3(raw_bytes: bytes) -> bytes:
-    cmd = [
-        "ffmpeg",
-        "-nostdin",
-        "-loglevel",
-        "error",
-        "-i",
-        "pipe:0",
-        "-vn",
-        "-ac",
-        "1",
-        "-ar",
-        "16000",
-        "-b:a",
-        "64k",
-        "-f",
-        "mp3",
-        "pipe:1",
-    ]
-    res = subprocess.run(cmd, input=raw_bytes, capture_output=True, timeout=20)
-    if res.returncode == 0 and res.stdout:
-        return res.stdout
-    return b
+REMOTE_DEVICES: Dict[str, dict] = {}
+VOICE_CLIPS: Dict[str, dict] = {}
 
 
-def get_or_create_device(device_id: str, pin: str) -> dict:
-    dev = REMOTE_DEVICES.get(device_id)
-    if dev is None:
+def get_device(dev_id: str, pin: str) -> dict:
+    dev = REMOTE_DEVICES.get(dev_id)
+    if not dev:
         dev = {
             "pin": pin,
-            "frame": b"",
+            "frame": None,
             "frame_ts": 0.0,
-            "robot_seen_ts": 0.0,
             "last_viewer_ts": 0.0,
-            "cmds": deque(maxlen=12),
+            "last_robot_ts": time.time(),
+            "cmds": [],
         }
-        REMOTE_DEVICES[device_id] = dev
+        REMOTE_DEVICES[dev_id] = dev
     else:
         dev["pin"] = pin
+        dev["last_robot_ts"] = time.time()
     return dev
 
 
-def pop_cmds_response(dev: dict, default_text: str) -> str:
-    if dev["cmds"]:
-        items = []
-        while dev["cmds"]:
-            items.append(dev["cmds"].popleft())
-        return "CMD:" + "|".join(items)
-    return default_text
+def pop_cmds_response(dev: dict, default_resp: str) -> str:
+    cmds: List[str] = dev.get("cmds", [])
+    if not cmds:
+        return default_resp
+    out = "CMD:" + "|".join(cmds)
+    dev["cmds"] = []
+    return out
+
+
+def convert_audio_to_mp3(raw_bytes: bytes) -> bytes:
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("ffmpeg not found")
+    proc = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-i",
+            "pipe:0",
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-b:a",
+            "64k",
+            "-f",
+            "mp3",
+            "pipe:1",
+        ],
+        input=raw_bytes,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=25,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        err = proc.stderr.decode("utf-8", errors="ignore")[-300:]
+        raise RuntimeError(f"ffmpeg failed: {err}")
+    return proc.stdout
+
+
+def resolve_audio_stream_url(query: str) -> str:
+    q = query.strip()
+    if q.startswith("http://") or q.startswith("https://"):
+        target = q
+    else:
+        target = f"ytsearch1:{q}"
+    cmd = [
+        "yt-dlp",
+        "--no-playlist",
+        "-f",
+        "bestaudio/best",
+        "-g",
+        target,
+    ]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise RuntimeError(proc.stderr.strip() or "No stream URL found")
+    return proc.stdout.strip().splitlines()[0].strip()
 
 
 @app.get("/")
-def health():
-    return {"status": "ok", "service": "suri-music-api", "remote_devices": len(REMOTE_DEVICES)}
-
-
-def resolve_audio_url(query: str) -> str:
-    q = query.strip()
-    if q.startswith("http://") or q.startswith("https://"):
-        targets = [q]
-    else:
-        targets = [f"ytsearch1:{q}", f"scsearch1:{q}"]
-
-    for target in targets:
-        cmd = [
-            "yt-dlp",
-            "--no-playlist",
-            "--no-warnings",
-            "--quiet",
-            "-f",
-            "bestaudio/best",
-            "-g",
-            target,
-        ]
-        try:
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
-            if res.returncode == 0:
-                for line in res.stdout.splitlines():
-                    url = line.strip()
-                    if url.startswith("http://") or url.startswith("https://"):
-                        return url
-        except Exception:
-            continue
-    return ""
+async def root():
+    return {"status": "ok", "service": "suri-music-api", "devices": len(REMOTE_DEVICES)}
 
 
 @app.get("/play")
 async def play_music(q: str = Query(..., min_length=1)):
-    stream_url = await asyncio.to_thread(resolve_audio_url, q)
-    if not stream_url:
-        raise HTTPException(status_code=404, detail="Khong tim thay bai hat")
+    try:
+        stream_url = await asyncio.to_thread(resolve_audio_stream_url, q)
+    except Exception as e:
+        raise HTTPException(status_code=404, detail=f"Khong tim thay bai hat: {e}")
 
     ffmpeg_cmd = [
         "ffmpeg",
-        "-nostdin",
-        "-loglevel",
-        "error",
         "-reconnect",
         "1",
         "-reconnect_streamed",
         "1",
         "-reconnect_delay_max",
-        "3",
+        "5",
         "-i",
         stream_url,
         "-vn",
         "-ac",
         "1",
         "-ar",
-        "16000",
+        "24000",
         "-b:a",
         "64k",
         "-f",
         "mp3",
         "pipe:1",
     ]
-
     proc = await asyncio.create_subprocess_exec(
         *ffmpeg_cmd,
         stdout=asyncio.subprocess.PIPE,
@@ -139,7 +137,7 @@ async def play_music(q: str = Query(..., min_length=1)):
     async def iter_mp3():
         try:
             while True:
-                chunk = await proc.stdout.read(8192)
+                chunk = await proc.stdout.read(4096)
                 if not chunk:
                     break
                 yield chunk
@@ -149,29 +147,25 @@ async def play_music(q: str = Query(..., min_length=1)):
                     proc.kill()
                 except ProcessLookupError:
                     pass
-                await proc.wait()
 
     return StreamingResponse(iter_mp3(), media_type="audio/mpeg")
 
 
 @app.get("/cam/poll")
-async def cam_poll(id: str = Query(..., min_length=2), pin: str = Query("123456", min_length=1)):
-    dev = get_or_create_device(id.strip(), pin.strip())
-    now = time.time()
-    dev["robot_seen_ts"] = now
+async def cam_poll(id: str = Query(..., min_length=2), pin: str = Query(..., min_length=1)):
+    dev = get_device(id.strip(), pin.strip())
     if dev["cmds"]:
         return PlainTextResponse(pop_cmds_response(dev, "IDLE"))
-    if now - dev["last_viewer_ts"] <= 15.0:
+    if time.time() - dev["last_viewer_ts"] <= 15.0:
         return PlainTextResponse("WATCH")
     return PlainTextResponse("IDLE")
 
 
 @app.post("/cam/push")
-async def cam_push(request: Request, id: str = Query(..., min_length=2), pin: str = Query("123456", min_length=1)):
+async def cam_push(request: Request, id: str = Query(..., min_length=2), pin: str = Query(..., min_length=1)):
+    dev = get_device(id.strip(), pin.strip())
     body = await request.body()
-    dev = get_or_create_device(id.strip(), pin.strip())
     now = time.time()
-    dev["robot_seen_ts"] = now
     if body:
         dev["frame"] = body
         dev["frame_ts"] = now
@@ -190,7 +184,7 @@ async def cam_frame(id: str = Query(..., min_length=2), pin: str = Query(..., mi
     if dev["pin"] != pin.strip():
         raise HTTPException(status_code=403, detail="Sai ma PIN")
     dev["last_viewer_ts"] = time.time()
-    if not dev["frame"] or (time.time() - dev["frame_ts"] > 180.0):
+    if not dev["frame"] or (time.time() - dev["frame_ts"] > 900.0):
         raise HTTPException(status_code=503, detail="Dang cho khung hinh tu Suri...")
     return Response(
         content=dev["frame"],
@@ -215,8 +209,9 @@ async def cam_cmd(
     cmd_str = c.strip()
     if q.strip():
         cmd_str = f"{cmd_str}&q={q.strip()}"
-    dev["cmds"].append(cmd_str)
-    return PlainTextResponse("OK")
+    if len(dev["cmds"]) < 20:
+        dev["cmds"].append(cmd_str)
+    return {"status": "queued", "cmd": cmd_str}
 
 
 @app.post("/cam/talk")
@@ -226,110 +221,134 @@ async def cam_talk(request: Request, id: str = Query(..., min_length=2), pin: st
         raise HTTPException(status_code=404, detail="Robot chua online")
     if dev["pin"] != pin.strip():
         raise HTTPException(status_code=403, detail="Sai ma PIN")
+    dev["last_viewer_ts"] = time.time()
     raw = await request.body()
     if not raw or len(raw) < 200:
-        raise HTTPException(status_code=400, detail="Am thanh qua ngan")
-    mp3 = await asyncio.to_thread(convert_audio_to_mp3, raw)
-    if not mp3:
-        raise HTTPException(status_code=500, detail="Loi xu ly am thanh")
+        raise HTTPException(status_code=400, detail="Audio qua ngan")
+    if len(raw) > 2 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Audio qua lon")
+    try:
+        mp3_bytes = await asyncio.to_thread(convert_audio_to_mp3, raw)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
     now = time.time()
-    expired = [k for k, (_, ts) in VOICE_CLIPS.items() if now - ts > 120.0]
-    for k in expired:
-        VOICE_CLIPS.pop(k, None)
-    cid = secrets.token_hex(6)
-    VOICE_CLIPS[cid] = (mp3, now)
+    for k in list(VOICE_CLIPS.keys()):
+        if now - VOICE_CLIPS[k]["ts"] > 120.0:
+            VOICE_CLIPS.pop(k, None)
+
+    cid = uuid.uuid4().hex[:12]
+    VOICE_CLIPS[cid] = {"data": mp3_bytes, "ts": now}
     base = str(request.base_url).rstrip("/")
-    if ".onrender.com" in base and base.startswith("http://"):
+    if base.startswith("http://") and "onrender.com" in base:
         base = "https://" + base[7:]
-    dev["last_viewer_ts"] = now
-    dev["cmds"].append(f"PLAY_VOICE&q={base}/cam/voice/{cid}")
-    return PlainTextResponse("OK")
+    voice_url = f"{base}/cam/voice/{cid}"
+    if len(dev["cmds"]) < 20:
+        dev["cmds"].append(f"PLAY_VOICE&q={voice_url}")
+    return {"status": "queued", "bytes": len(mp3_bytes)}
 
 
 @app.get("/cam/voice/{cid}")
 async def cam_voice(cid: str):
-    item = VOICE_CLIPS.get(cid)
-    if not item:
-        raise HTTPException(status_code=404, detail="Het han")
-    return Response(content=item[0], media_type="audio/mpeg", headers={"Cache-Control": "no-store"})
+    clip = VOICE_CLIPS.get(cid)
+    if not clip:
+        raise HTTPException(status_code=404, detail="Voice het han")
+    return Response(content=clip["data"], media_type="audio/mpeg")
 
 
 @app.get("/watch", response_class=HTMLResponse)
-async def watch_page():
-    return """<!DOCTYPE html><html><head><meta charset='utf-8'>
-<meta name='viewport' content='width=device-width,initial-scale=1,user-scalable=no'>
-<title>Suri Remote Camera</title>
+async def watch_page(id: str = "", pin: str = ""):
+    safe_id = quote(id.strip(), safe="-_")
+    safe_pin = quote(pin.strip(), safe="")
+    html = """<!DOCTYPE html><html><head><meta charset='utf-8'>
+<meta name='viewport' content='width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no'>
+<title>Suri Remote Control</title>
 <style>
-*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-body{margin:0;background:#0f172a;color:#f8fafc;font-family:sans-serif;text-align:center;padding:10px}
-h3{margin:4px 0 8px;color:#38bdf8}
-.card{max-width:460px;margin:0 auto 10px;background:#1e293b;padding:12px;border-radius:12px;border:1px solid #334155}
-img{width:100%;max-width:460px;min-height:220px;object-fit:contain;border-radius:12px;border:2px solid #334155;background:#000}
-.pad{display:grid;grid-template-columns:repeat(3,88px);gap:8px;justify-content:center;margin:10px auto}
-.row{display:flex;gap:6px;justify-content:center;flex-wrap:wrap;margin:8px auto;max-width:460px}
-button{padding:12px 10px;font-size:14px;font-weight:bold;border:none;border-radius:10px;background:#2563eb;color:#fff;cursor:pointer;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
-button:active,button.held{background:#1d4ed8;transform:scale(0.96)}
-.stop{background:#dc2626}.head{background:#0d9488}.ui{background:#7c3aed}.wake{background:#059669}
-input{padding:9px;border-radius:8px;border:1px solid #475569;background:#0f172a;color:#fff;width:150px;font-size:14px}
-#status{font-size:13px;color:#94a3b8;margin:6px 0}
-#topbar{display:none;max-width:460px;margin:0 auto 8px;justify-content:space-between;align-items:center;font-size:13px;color:#4ade80;background:#1e293b;padding:6px 10px;border-radius:8px}
+*{box-sizing:border-box;-webkit-touch-callout:none;-webkit-user-select:none;user-select:none;}
+input{-webkit-user-select:text;user-select:text;}
+body{font-family:sans-serif;background:#0f172a;color:#f8fafc;margin:0;padding:12px;text-align:center;}
+.card{max-width:440px;margin:10px auto;background:#1e293b;border-radius:14px;padding:12px;box-shadow:0 6px 20px rgba(0,0,0,.35);}
+.row{display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin:8px 0;}
+input{padding:10px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#fff;font-size:15px;}
+button{background:#334155;color:#fff;border:none;border-radius:10px;padding:12px 14px;font-size:15px;font-weight:700;cursor:pointer;touch-action:manipulation;}
+button:active,button.held{background:#0284c7;}
+.stop{background:#dc2626;} .go{background:#16a34a;} .talk{background:#7c3aed;width:100%;padding:14px;font-size:16px;}
+.talk.held{background:#db2777;}
+img{width:100%;border-radius:10px;background:#000;min-height:220px;object-fit:contain;-webkit-touch-callout:none;}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;max-width:290px;margin:10px auto;}
+.topbar{display:none;justify-content:space-between;align-items:center;font-size:13px;color:#94a3b8;margin-bottom:8px;}
+#st,#talkst{font-size:13px;color:#38bdf8;margin:6px 0;min-height:18px;}
 </style></head><body>
-<h3>SURI XEM TU XA</h3>
-<div id='topbar'><span id='topinfo'>Dang xem...</span><button class='head' style='padding:5px 10px;font-size:12px' onclick='showLogin()'>Doi may</button></div>
 <div class='card' id='logincard'>
-  <div class='row' style='margin:0'>
-    <input id='rid' placeholder='Ma Robot (vd: suri-4780b8)'/>
-    <input id='rpin' type='password' placeholder='Ma PIN'/>
-    <button class='head' onclick='connectCam()'>Ket Noi</button>
+  <h3 style='margin:4px 0 10px'>Ket noi Suri tu xa</h3>
+  <div class='row'>
+    <input id='rid' placeholder='Ma Robot (vd: suri-4780b8)' value='__ID__' style='flex:1;min-width:150px'>
+    <input id='rpin' placeholder='Ma PIN' type='password' value='__PIN__' style='width:110px'>
   </div>
-  <div id='status'>Nhap Ma Robot va PIN de xem camera</div>
+  <button class='go' style='width:100%' onclick='connectCam()'>Ket noi ngay</button>
 </div>
-<div id='panel' style='display:none'>
-  <img id='cam' alt='Dang ket noi camera Suri...'/>
-  <div class='pad'>
-    <button class='head' onpointerdown="hold('STRAFE_LEFT',this)" onpointerup="rel(this)" onpointercancel="rel(this)" onpointerleave="rel(this)">Ngang T</button>
-    <button onpointerdown="hold('FORWARD',this)" onpointerup="rel(this)" onpointercancel="rel(this)" onpointerleave="rel(this)">Tien</button>
-    <button class='head' onpointerdown="hold('STRAFE_RIGHT',this)" onpointerup="rel(this)" onpointercancel="rel(this)" onpointerleave="rel(this)">Ngang P</button>
-    <button onpointerdown="hold('LEFT',this)" onpointerup="rel(this)" onpointercancel="rel(this)" onpointerleave="rel(this)">Trai</button>
-    <button class='stop' onclick="relAll()">DUNG</button>
-    <button onpointerdown="hold('RIGHT',this)" onpointerup="rel(this)" onpointercancel="rel(this)" onpointerleave="rel(this)">Phai</button>
-    <div></div><button onpointerdown="hold('BACKWARD',this)" onpointerup="rel(this)" onpointercancel="rel(this)" onpointerleave="rel(this)">Lui</button><div></div>
+
+<div class='card' id='panel' style='display:none'>
+  <div class='topbar' id='topbar'>
+    <span id='topinfo'>Dang xem</span>
+    <button style='padding:6px 10px;font-size:12px' onclick="document.getElementById('logincard').style.display='block'">Doi ID/PIN</button>
   </div>
-  <div class='row'>
-    <button class='head' onclick="cmd('HEAD_LEFT')">Dau Trai</button>
-    <button class='head' onclick="cmd('HEAD_CENTER')">Nhin Thang</button>
-    <button class='head' onclick="cmd('HEAD_RIGHT')">Dau Phai</button>
-    <button class='head' onclick="cmd('HEAD_NOD')">Gat Dau</button>
+  <img id='cam' alt='Camera Suri'>
+  <div id='st'>Dang ket noi...</div>
+
+  <div class='grid'>
+    <button onpointerdown="hold('STRAFE_LEFT',this)" onpointerup='rel(this)' onpointercancel='rel(this)' onpointerleave='rel(this)'>Ngang T</button>
+    <button onpointerdown="hold('FORWARD',this)" onpointerup='rel(this)' onpointercancel='rel(this)' onpointerleave='rel(this)'>Tien</button>
+    <button onpointerdown="hold('STRAFE_RIGHT',this)" onpointerup='rel(this)' onpointercancel='rel(this)' onpointerleave='rel(this)'>Ngang P</button>
+    <button onpointerdown="hold('LEFT',this)" onpointerup='rel(this)' onpointercancel='rel(this)' onpointerleave='rel(this)'>Quay T</button>
+    <button class='stop' onclick='relAll()'>DUNG</button>
+    <button onpointerdown="hold('RIGHT',this)" onpointerup='rel(this)' onpointercancel='rel(this)' onpointerleave='rel(this)'>Quay P</button>
+    <div></div>
+    <button onpointerdown="hold('BACKWARD',this)" onpointerup='rel(this)' onpointercancel='rel(this)' onpointerleave='rel(this)'>Lui</button>
+    <div></div>
   </div>
+
   <div class='row'>
-    <button class='ui' onclick="cmd('UI_MOCHAN')">Mat Mochan</button>
-    <button class='ui' onclick="cmd('UI_CLASSIC')">Man Hinh Chu</button>
-    <button class='ui' onclick="cmd('UI_CLOCK')">Anh Be+Gio</button>
+    <button onclick="cmd('HEAD_LEFT')">Dau Trai</button>
+    <button onclick="cmd('HEAD_CENTER')">Nhin Thang</button>
+    <button onclick="cmd('HEAD_RIGHT')">Dau Phai</button>
+    <button onclick="cmd('HEAD_NOD')">Gat Dau</button>
   </div>
+
   <div class='row'>
-    <button class='head' onclick="cmd('VOL_DOWN')">Am -</button>
-    <button class='head' onclick="cmd('VOL_UP')">Am +</button>
-    <button class='wake' onclick="cmd('WAKE_SURI')">Danh Thuc Suri</button>
+    <button class='go' onclick="cmd('LIGHT_ON')">Bat Den</button>
+    <button class='stop' onclick="cmd('LIGHT_OFF')">Tat Den</button>
+    <button class='go' onclick="cmd('PUMP_ON')">Bat Bom</button>
+    <button class='stop' onclick="cmd('PUMP_OFF')">Tat Bom</button>
+  </div>
+
+  <div class='row'>
+    <button class='talk' onpointerdown='startTalk(this)' onpointerup='stopTalk(this)' onpointercancel='stopTalk(this)' onpointerleave='stopTalk(this)'>Giu de noi (Bo dam)</button>
+  </div>
+  <div id='talkst'></div>
+
+  <div class='row'>
+    <input id='song' placeholder='Ten bai hat...' style='flex:1;min-width:140px'>
+    <button class='go' onclick='play()'>Nghe nhac</button>
+    <button class='stop' onclick="cmd('STOP_MUSIC')">Dung nhac</button>
+  </div>
+
+  <div class='row'>
+    <button onclick="cmd('VOL_DOWN')">Loa -</button>
+    <button onclick="cmd('VOL_UP')">Loa +</button>
+    <button onclick="cmd('WAKE_SURI')">Goi Suri</button>
     <button class='stop' onclick="if(confirm('Cho Suri ngu dong tu xa?'))cmd('SLEEP_NOW')">Ngu Dong</button>
   </div>
-  <div class='row'>
-    <button id='talkbtn' class='wake' style='width:100%;max-width:300px;padding:14px 12px;font-size:15px' onpointerdown='startTalk(this)' onpointerup='stopTalk(this)' onpointercancel='stopTalk(this)'>Giu de noi (Bo dam)</button>
-  </div>
-  <div id='talkst' style='font-size:12px;color:#94a3b8;margin-bottom:6px'></div>
-  <div class='row'>
-    <input id='song' placeholder='Ten bai hat...'/>
-    <button onclick='play()'>Phat Nhac</button>
-    <button class='stop' onclick="cmd('STOP_MUSIC')">Tat Nhac</button>
-  </div>
 </div>
+
 <script>
-const p=new URLSearchParams(location.search);
-const ridEl=document.getElementById('rid'), rpinEl=document.getElementById('rpin'), stEl=document.getElementById('status'), cam=document.getElementById('cam');
-ridEl.value=p.get('id')||localStorage.getItem('suri_id')||'';
-rpinEl.value=p.get('pin')||localStorage.getItem('suri_pin')||'123456';
-document.querySelectorAll('button').forEach(b=>b.addEventListener('contextmenu',e=>e.preventDefault()));
+const ridEl=document.getElementById('rid'), rpinEl=document.getElementById('rpin');
+const cam=document.getElementById('cam'), stEl=document.getElementById('st');
+if(!ridEl.value && localStorage.getItem('suri_id')) ridEl.value=localStorage.getItem('suri_id');
+if(!rpinEl.value && localStorage.getItem('suri_pin')) rpinEl.value=localStorage.getItem('suri_pin');
 let active=false, timer=null, heldCmd='';
-function showLogin(){document.getElementById('logincard').style.display='block';document.getElementById('topbar').style.display='none';}
+document.addEventListener('contextmenu',e=>e.preventDefault());
+document.addEventListener('selectstart',e=>{if(e.target.tagName!=='INPUT')e.preventDefault();});
 function connectCam(){
   const id=ridEl.value.trim(), pin=rpinEl.value.trim();
   if(!id||!pin){stEl.textContent='Vui long nhap du Ma Robot va PIN';return;}
@@ -347,7 +366,8 @@ cam.onload=()=>{
   document.getElementById('logincard').style.display='none';
   document.getElementById('topbar').style.display='flex';
   document.getElementById('topinfo').textContent='Dang xem: '+ridEl.value.trim();
-  clearTimeout(timer); timer=setTimeout(loadNext,200);
+  stEl.textContent='Ket noi on dinh';
+  clearTimeout(timer); timer=setTimeout(loadNext,70);
 };
 cam.onerror=()=>{stEl.textContent='Dang cho Suri gui hinh (hoac sai PIN)...'; clearTimeout(timer); timer=setTimeout(loadNext,1200);};
 function cmd(c){
@@ -364,7 +384,7 @@ function play(){
 }
 let micStream=null, rec=null, recChunks=[], recStart=0, talking=false;
 async function startTalk(el){
-  if(talking)return; talking=true;
+  if(talking)return; talking=true; if(el)el.classList.add('held');
   const st=document.getElementById('talkst');
   try{
     if(!micStream) micStream=await navigator.mediaDevices.getUserMedia({audio:true});
@@ -385,19 +405,19 @@ async function startTalk(el){
       }catch(e){st.textContent='Mat ket noi khi gui giong noi';}
     };
     rec.start();
-    el.textContent='Dang ghi am... (Tha ra de gui)';
-    el.style.background='#dc2626';
-    st.textContent='Dang thu am giong cua ban...';
-  }catch(e){
-    talking=false;
-    st.textContent='Khong mo duoc Micro (hay cap quyen Mic cho trinh duyet)';
-  }
+    st.textContent='Dang thu am... Tha tay ra de gui!';
+  }catch(e){talking=false;if(el)el.classList.remove('held');st.textContent='Khong mo duoc Micro trinh duyet';}
 }
 function stopTalk(el){
-  if(!talking)return; talking=false;
-  el.textContent='Giu de noi (Bo dam)';
-  el.style.background='#059669';
-  if(rec&&rec.state==='recording') rec.stop();
+  if(!talking)return; talking=false; if(el)el.classList.remove('held');
+  if(rec&&rec.state!=='inactive') rec.stop();
 }
-if(p.get('id')&&p.get('pin')) connectCam();
+if(ridEl.value && rpinEl.value) connectCam();
 </script></body></html>"""
+    html = html.replace("__ID__", safe_id).replace("__PIN__", safe_pin)
+    return HTMLResponse(html)
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "5556"))
+    uvicorn.run(app, host="0.0.0.0", port=port)
