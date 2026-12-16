@@ -77,22 +77,27 @@ def convert_audio_to_mp3(raw_bytes: bytes) -> bytes:
 
 def resolve_audio_stream_url(query: str) -> str:
     q = query.strip()
-    if q.startswith("http://") or q.startswith("https://"):
-        target = q
-    else:
-        target = f"ytsearch1:{q}"
-    cmd = [
-        "yt-dlp",
-        "--no-playlist",
-        "-f",
-        "bestaudio/best",
-        "-g",
-        target,
-    ]
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
-    if proc.returncode != 0 or not proc.stdout.strip():
-        raise RuntimeError(proc.stderr.strip() or "No stream URL found")
-    return proc.stdout.strip().splitlines()[0].strip()
+    is_url = q.startswith("http://") or q.startswith("https://")
+    targets = [q] if is_url else [f"ytsearch1:{q}", f"scsearch1:{q}"]
+    last_err = "No stream URL found"
+    for target in targets:
+        cmd = [
+            "yt-dlp",
+            "--no-playlist",
+            "--no-warnings",
+            "--no-check-certificates",
+            "--extractor-args",
+            "youtube:player_client=android,ios,tv_embedded,web",
+            "-f",
+            "bestaudio/best",
+            "-g",
+            target,
+        ]
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip().splitlines()[0].strip()
+        last_err = proc.stderr.strip() or last_err
+    raise RuntimeError(last_err)
 
 
 @app.get("/")
@@ -102,13 +107,17 @@ async def root():
 
 @app.get("/play")
 async def play_music(q: str = Query(..., min_length=1)):
+    q_clean = q.strip()
+    is_url = q_clean.startswith("http://") or q_clean.startswith("https://")
     try:
-        stream_url = await asyncio.to_thread(resolve_audio_stream_url, q)
+        stream_url = await asyncio.to_thread(resolve_audio_stream_url, q_clean)
     except Exception as e:
         raise HTTPException(status_code=404, detail=f"Khong tim thay bai hat: {e}")
 
     ffmpeg_cmd = [
         "ffmpeg",
+        "-user_agent",
+        "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
         "-reconnect",
         "1",
         "-reconnect_streamed",
@@ -121,7 +130,7 @@ async def play_music(q: str = Query(..., min_length=1)):
         "-ac",
         "1",
         "-ar",
-        "24000",
+        "16000",
         "-b:a",
         "64k",
         "-f",
@@ -134,8 +143,36 @@ async def play_music(q: str = Query(..., min_length=1)):
         stderr=asyncio.subprocess.DEVNULL,
     )
 
+    first_chunk = await proc.stdout.read(4096)
+    if not first_chunk and not is_url:
+        # Fallback sang SoundCloud neu YouTube chan luong ffmpeg tren Render
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        try:
+            sc_url = await asyncio.to_thread(resolve_audio_stream_url, f"scsearch1:{q_clean}")
+            ffmpeg_cmd[ffmpeg_cmd.index("-i") + 1] = sc_url
+            proc = await asyncio.create_subprocess_exec(
+                *ffmpeg_cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            first_chunk = await proc.stdout.read(4096)
+        except Exception:
+            first_chunk = b""
+
+    if not first_chunk:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        raise HTTPException(status_code=502, detail="Khong doc duoc luong nhac")
+
     async def iter_mp3():
         try:
+            yield first_chunk
             while True:
                 chunk = await proc.stdout.read(4096)
                 if not chunk:
