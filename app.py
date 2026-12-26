@@ -409,4 +409,86 @@ function connectCam(){
 }
 function loadNext(){
   if(!active)return;
-  const id=encodeURIComponent(rid
+  const id=encodeURIComponent(ridEl.value.trim()), pin=encodeURIComponent(rpinEl.value.trim());
+  cam.src='/cam/frame?id='+id+'&pin='+pin+'&t='+Date.now();
+}
+cam.onload=()=>{
+  document.getElementById('logincard').style.display='none';
+  document.getElementById('topbar').style.display='flex';
+  document.getElementById('topinfo').textContent='Dang xem: '+ridEl.value.trim();
+  stEl.textContent='Ket noi on dinh';
+  clearTimeout(timer); timer=setTimeout(loadNext,70);
+};
+cam.onerror=async()=>{
+  if(!active)return;
+  const id=encodeURIComponent(ridEl.value.trim()), pin=encodeURIComponent(rpinEl.value.trim());
+  let delay=1200;
+  try{
+    const r=await fetch('/cam/frame?id='+id+'&pin='+pin+'&check=1',{method:'GET'});
+    if(r.status===403){
+      stEl.textContent='Sai ma PIN! Vui long nhap lai.';
+      document.getElementById('logincard').style.display='block';
+      delay=3000;
+    }else if(r.status===404){
+      stEl.textContent='Robot chua online (kiem tra nguon/Wi-Fi).';
+      delay=2000;
+    }else{
+      stEl.textContent='Dang cho Suri gui hinh...';
+    }
+  }catch(e){
+    stEl.textContent='Mat ket noi toi server...';
+  }
+  clearTimeout(timer); timer=setTimeout(loadNext,delay);
+};
+function cmd(c){
+  const id=encodeURIComponent(ridEl.value.trim()), pin=encodeURIComponent(rpinEl.value.trim());
+  fetch('/cam/cmd?id='+id+'&pin='+pin+'&c='+encodeURIComponent(c)).catch(()=>{});
+}
+function hold(c,el){if(heldCmd===c)return;heldCmd=c;if(el)el.classList.add('held');cmd(c);}
+function rel(el){if(el)el.classList.remove('held');if(heldCmd){heldCmd='';cmd('STOP');}}
+function relAll(){heldCmd='';document.querySelectorAll('.held').forEach(e=>e.classList.remove('held'));cmd('STOP');}
+function play(){
+  const q=document.getElementById('song').value.trim(); if(!q)return;
+  const id=encodeURIComponent(ridEl.value.trim()), pin=encodeURIComponent(rpinEl.value.trim());
+  fetch('/cam/cmd?id='+id+'&pin='+pin+'&c=PLAY_MUSIC&q='+encodeURIComponent(q)).catch(()=>{});
+}
+let micStream=null, rec=null, recChunks=[], recStart=0, talking=false;
+async function startTalk(el){
+  if(talking)return; talking=true; if(el)el.classList.add('held');
+  const st=document.getElementById('talkst');
+  try{
+    if(!micStream) micStream=await navigator.mediaDevices.getUserMedia({audio:true});
+    if(!talking)return;
+    const mime=['audio/mp4','audio/webm;codecs=opus','audio/webm','audio/ogg'].find(t=>window.MediaRecorder&&MediaRecorder.isTypeSupported(t))||'';
+    rec=mime?new MediaRecorder(micStream,{mimeType:mime}):new MediaRecorder(micStream);
+    recChunks=[]; recStart=Date.now();
+    rec.ondataavailable=e=>{if(e.data&&e.data.size>0)recChunks.push(e.data);};
+    rec.onstop=async()=>{
+      const dur=Date.now()-recStart;
+      if(dur<250||recChunks.length===0){st.textContent='Giu lau hon 1 chut de noi nha!';return;}
+      const blob=new Blob(recChunks,{type:rec.mimeType||'audio/webm'});
+      st.textContent='Dang gui giong noi toi Suri...';
+      const id=encodeURIComponent(ridEl.value.trim()), pin=encodeURIComponent(rpinEl.value.trim());
+      try{
+        const r=await fetch('/cam/talk?id='+id+'&pin='+pin,{method:'POST',body:blob});
+        st.textContent=r.ok?'Da gui! Suri dang phat ra loa.':'Loi gui giong noi ('+r.status+')';
+      }catch(e){st.textContent='Mat ket noi khi gui giong noi';}
+    };
+    rec.start();
+    st.textContent='Dang thu am... Tha tay ra de gui!';
+  }catch(e){talking=false;if(el)el.classList.remove('held');st.textContent='Khong mo duoc Micro trinh duyet';}
+}
+function stopTalk(el){
+  if(!talking)return; talking=false; if(el)el.classList.remove('held');
+  if(rec&&rec.state!=='inactive') rec.stop();
+}
+if(ridEl.value && rpinEl.value) connectCam();
+</script></body></html>"""
+    html = html.replace("__ID__", safe_id).replace("__PIN__", safe_pin)
+    return HTMLResponse(html)
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "5556"))
+    uvicorn.run(app, host="0.0.0.0", port=port)
+    
