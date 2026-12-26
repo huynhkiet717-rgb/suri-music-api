@@ -1,11 +1,11 @@
 import asyncio
+import html as html_lib
 import os
 import shutil
 import subprocess
 import time
 import uuid
-from typing import Dict, List, Optional
-from urllib.parse import quote
+from typing import Dict, List
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -16,8 +16,22 @@ app = FastAPI(title="Suri Music & Remote Cam API")
 REMOTE_DEVICES: Dict[str, dict] = {}
 VOICE_CLIPS: Dict[str, dict] = {}
 
+DEVICE_TTL_SEC = 24 * 3600.0  # Don thiet bi offline qua 24 gio
+VOICE_TTL_SEC = 120.0
+
+
+def cleanup_stale_data() -> None:
+    now = time.time()
+    for dev_id in list(REMOTE_DEVICES.keys()):
+        if now - REMOTE_DEVICES[dev_id].get("last_robot_ts", 0.0) > DEVICE_TTL_SEC:
+            REMOTE_DEVICES.pop(dev_id, None)
+    for cid in list(VOICE_CLIPS.keys()):
+        if now - VOICE_CLIPS[cid].get("ts", 0.0) > VOICE_TTL_SEC:
+            VOICE_CLIPS.pop(cid, None)
+
 
 def get_device(dev_id: str, pin: str) -> dict:
+    now = time.time()
     dev = REMOTE_DEVICES.get(dev_id)
     if not dev:
         dev = {
@@ -25,13 +39,13 @@ def get_device(dev_id: str, pin: str) -> dict:
             "frame": None,
             "frame_ts": 0.0,
             "last_viewer_ts": 0.0,
-            "last_robot_ts": time.time(),
+            "last_robot_ts": now,
             "cmds": [],
         }
         REMOTE_DEVICES[dev_id] = dev
     else:
         dev["pin"] = pin
-        dev["last_robot_ts"] = time.time()
+        dev["last_robot_ts"] = now
     return dev
 
 
@@ -102,6 +116,7 @@ def resolve_audio_stream_url(query: str) -> str:
 
 @app.get("/")
 async def root():
+    cleanup_stale_data()
     return {"status": "ok", "service": "suri-music-api", "devices": len(REMOTE_DEVICES)}
 
 
@@ -190,6 +205,7 @@ async def play_music(q: str = Query(..., min_length=1)):
 
 @app.get("/cam/poll")
 async def cam_poll(id: str = Query(..., min_length=2), pin: str = Query(..., min_length=1)):
+    cleanup_stale_data()
     dev = get_device(id.strip(), pin.strip())
     if dev["cmds"]:
         return PlainTextResponse(pop_cmds_response(dev, "IDLE"))
@@ -243,9 +259,10 @@ async def cam_cmd(
     if dev["pin"] != pin.strip():
         raise HTTPException(status_code=403, detail="Sai ma PIN")
     dev["last_viewer_ts"] = time.time()
-    cmd_str = c.strip()
-    if q.strip():
-        cmd_str = f"{cmd_str}&q={q.strip()}"
+    cmd_str = c.strip().replace("|", "")
+    q_clean = q.strip().replace("|", " ")
+    if q_clean:
+        cmd_str = f"{cmd_str}&q={q_clean}"
     if len(dev["cmds"]) < 20:
         dev["cmds"].append(cmd_str)
     return {"status": "queued", "cmd": cmd_str}
@@ -269,13 +286,9 @@ async def cam_talk(request: Request, id: str = Query(..., min_length=2), pin: st
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
-    now = time.time()
-    for k in list(VOICE_CLIPS.keys()):
-        if now - VOICE_CLIPS[k]["ts"] > 120.0:
-            VOICE_CLIPS.pop(k, None)
-
+    cleanup_stale_data()
     cid = uuid.uuid4().hex[:12]
-    VOICE_CLIPS[cid] = {"data": mp3_bytes, "ts": now}
+    VOICE_CLIPS[cid] = {"data": mp3_bytes, "ts": time.time()}
     base = str(request.base_url).rstrip("/")
     if base.startswith("http://") and "onrender.com" in base:
         base = "https://" + base[7:]
@@ -295,8 +308,8 @@ async def cam_voice(cid: str):
 
 @app.get("/watch", response_class=HTMLResponse)
 async def watch_page(id: str = "", pin: str = ""):
-    safe_id = quote(id.strip(), safe="-_")
-    safe_pin = quote(pin.strip(), safe="")
+    safe_id = html_lib.escape(id.strip(), quote=True)
+    safe_pin = html_lib.escape(pin.strip(), quote=True)
     html = """<!DOCTYPE html><html><head><meta charset='utf-8'>
 <meta name='viewport' content='width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no'>
 <title>Suri Remote Control</title>
@@ -396,65 +409,4 @@ function connectCam(){
 }
 function loadNext(){
   if(!active)return;
-  const id=encodeURIComponent(ridEl.value.trim()), pin=encodeURIComponent(rpinEl.value.trim());
-  cam.src='/cam/frame?id='+id+'&pin='+pin+'&t='+Date.now();
-}
-cam.onload=()=>{
-  document.getElementById('logincard').style.display='none';
-  document.getElementById('topbar').style.display='flex';
-  document.getElementById('topinfo').textContent='Dang xem: '+ridEl.value.trim();
-  stEl.textContent='Ket noi on dinh';
-  clearTimeout(timer); timer=setTimeout(loadNext,70);
-};
-cam.onerror=()=>{stEl.textContent='Dang cho Suri gui hinh (hoac sai PIN)...'; clearTimeout(timer); timer=setTimeout(loadNext,1200);};
-function cmd(c){
-  const id=encodeURIComponent(ridEl.value.trim()), pin=encodeURIComponent(rpinEl.value.trim());
-  fetch('/cam/cmd?id='+id+'&pin='+pin+'&c='+encodeURIComponent(c)).catch(()=>{});
-}
-function hold(c,el){if(heldCmd===c)return;heldCmd=c;if(el)el.classList.add('held');cmd(c);}
-function rel(el){if(el)el.classList.remove('held');if(heldCmd){heldCmd='';cmd('STOP');}}
-function relAll(){heldCmd='';document.querySelectorAll('.held').forEach(e=>e.classList.remove('held'));cmd('STOP');}
-function play(){
-  const q=document.getElementById('song').value.trim(); if(!q)return;
-  const id=encodeURIComponent(ridEl.value.trim()), pin=encodeURIComponent(rpinEl.value.trim());
-  fetch('/cam/cmd?id='+id+'&pin='+pin+'&c=PLAY_MUSIC&q='+encodeURIComponent(q)).catch(()=>{});
-}
-let micStream=null, rec=null, recChunks=[], recStart=0, talking=false;
-async function startTalk(el){
-  if(talking)return; talking=true; if(el)el.classList.add('held');
-  const st=document.getElementById('talkst');
-  try{
-    if(!micStream) micStream=await navigator.mediaDevices.getUserMedia({audio:true});
-    if(!talking)return;
-    const mime=['audio/mp4','audio/webm;codecs=opus','audio/webm','audio/ogg'].find(t=>window.MediaRecorder&&MediaRecorder.isTypeSupported(t))||'';
-    rec=mime?new MediaRecorder(micStream,{mimeType:mime}):new MediaRecorder(micStream);
-    recChunks=[]; recStart=Date.now();
-    rec.ondataavailable=e=>{if(e.data&&e.data.size>0)recChunks.push(e.data);};
-    rec.onstop=async()=>{
-      const dur=Date.now()-recStart;
-      if(dur<250||recChunks.length===0){st.textContent='Giu lau hon 1 chut de noi nha!';return;}
-      const blob=new Blob(recChunks,{type:rec.mimeType||'audio/webm'});
-      st.textContent='Dang gui giong noi toi Suri...';
-      const id=encodeURIComponent(ridEl.value.trim()), pin=encodeURIComponent(rpinEl.value.trim());
-      try{
-        const r=await fetch('/cam/talk?id='+id+'&pin='+pin,{method:'POST',body:blob});
-        st.textContent=r.ok?'Da gui! Suri dang phat ra loa.':'Loi gui giong noi ('+r.status+')';
-      }catch(e){st.textContent='Mat ket noi khi gui giong noi';}
-    };
-    rec.start();
-    st.textContent='Dang thu am... Tha tay ra de gui!';
-  }catch(e){talking=false;if(el)el.classList.remove('held');st.textContent='Khong mo duoc Micro trinh duyet';}
-}
-function stopTalk(el){
-  if(!talking)return; talking=false; if(el)el.classList.remove('held');
-  if(rec&&rec.state!=='inactive') rec.stop();
-}
-if(ridEl.value && rpinEl.value) connectCam();
-</script></body></html>"""
-    html = html.replace("__ID__", safe_id).replace("__PIN__", safe_pin)
-    return HTMLResponse(html)
-
-
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", "5556"))
-    uvicorn.run(app, host="0.0.0.0", port=port)
+  const id=encodeURIComponent(rid
