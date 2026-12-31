@@ -355,6 +355,7 @@ button{background:#334155;color:#fff;border:none;border-radius:10px;padding:12px
 button:active,button.held{background:#0284c7;}
 .stop{background:#dc2626;} .go{background:#16a34a;} .talk{background:#7c3aed;width:100%;padding:14px;font-size:16px;}
 .talk.held{background:#db2777;}
+.zalo{background:#0068ff;}
 img{width:100%;border-radius:10px;background:#000;min-height:220px;object-fit:contain;-webkit-touch-callout:none;}
 .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;max-width:290px;margin:10px auto;}
 .topbar{display:none;justify-content:space-between;align-items:center;font-size:13px;color:#94a3b8;margin-bottom:8px;}
@@ -396,6 +397,13 @@ img{width:100%;border-radius:10px;background:#000;min-height:220px;object-fit:co
     <button onclick="cmd('HEAD_CENTER')">Nhin Thang</button>
     <button onclick="cmd('HEAD_RIGHT')">Dau Phai</button>
     <button onclick="cmd('HEAD_NOD')">Gat Dau</button>
+  </div>
+
+  <div class='row'>
+    <button class='zalo' onclick="cmd('SNAP_ZALO')">Chup gui Zalo</button>
+    <button class='go' onclick="cmd('GUARD_ON')">Trong Nha</button>
+    <button onclick="cmd('MODE_SHOP')">Coi Quan</button>
+    <button class='stop' onclick="cmd('MODE_HOME')">O Nha</button>
   </div>
 
   <div class='row'>
