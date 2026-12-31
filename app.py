@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List
 
 import uvicorn
@@ -112,6 +113,16 @@ def resolve_audio_stream_url(query: str) -> str:
             return proc.stdout.strip().splitlines()[0].strip()
         last_err = proc.stderr.strip() or last_err
     raise RuntimeError(last_err)
+
+
+def send_zalo_photo_sync(token: str, chat_id: str, img_bytes: bytes, caption: str) -> dict:
+    import requests
+
+    url = f"https://bot-api.zaloplatforms.com/bot{token}/sendPhoto"
+    files = {"photo": ("suri.jpg", img_bytes, "image/jpeg")}
+    data = {"chat_id": chat_id, "caption": caption}
+    r = requests.post(url, data=data, files=files, timeout=20)
+    return {"ok": r.ok, "status": r.status_code, "zalo": r.text}
 
 
 @app.get("/")
@@ -306,6 +317,26 @@ async def cam_voice(cid: str):
     return Response(content=clip["data"], media_type="audio/mpeg")
 
 
+@app.post("/alert-photo")
+async def alert_photo(request: Request):
+    token = os.environ.get("ZALO_BOT_TOKEN", "").strip()
+    chat_id = os.environ.get("ZALO_CHAT_ID", "").strip()
+    if not token or not chat_id:
+        return {"ok": False, "error": "Chua cau hinh ZALO_BOT_TOKEN/ZALO_CHAT_ID"}
+
+    img_bytes = await request.body()
+    if not img_bytes:
+        return {"ok": False, "error": "Khong co du lieu anh"}
+
+    vn_time = datetime.now(timezone(timedelta(hours=7))).strftime("%H:%M:%S %d/%m/%Y")
+    caption = request.query_params.get("msg") or f"Suri phát hiện có người lúc {vn_time}"
+
+    try:
+        return await asyncio.to_thread(send_zalo_photo_sync, token, chat_id, img_bytes, caption)
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
 @app.get("/watch", response_class=HTMLResponse)
 async def watch_page(id: str = "", pin: str = ""):
     safe_id = html_lib.escape(id.strip(), quote=True)
@@ -359,6 +390,8 @@ img{width:100%;border-radius:10px;background:#000;min-height:220px;object-fit:co
   </div>
 
   <div class='row'>
+    <button onclick="cmd('HEAD_UP')">Nhin Len</button>
+    <button onclick="cmd('HEAD_DOWN')">Nhin Xuong</button>
     <button onclick="cmd('HEAD_LEFT')">Dau Trai</button>
     <button onclick="cmd('HEAD_CENTER')">Nhin Thang</button>
     <button onclick="cmd('HEAD_RIGHT')">Dau Phai</button>
@@ -491,4 +524,3 @@ if(ridEl.value && rpinEl.value) connectCam();
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "5556"))
     uvicorn.run(app, host="0.0.0.0", port=port)
-    
