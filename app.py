@@ -623,4 +623,139 @@ img{width:100%;border-radius:10px;background:#000;min-height:220px;object-fit:co
     <button onclick="cmd('HEAD_LEFT')">Dau Trai</button>
     <button onclick="cmd('HEAD_CENTER')">Nhin Thang</button>
     <button onclick="cmd('HEAD_RIGHT')">Dau Phai</button>
-    <button onclick="
+    <button onclick="cmd('HEAD_NOD')">Gat Dau</button>
+  </div>
+
+  <div class='row'>
+    <button class='zalo' onclick="cmd('SNAP_ZALO')">Chup gui Zalo</button>
+    <button class='go' onclick="cmd('GUARD_ON')">Trong Nha</button>
+    <button onclick="cmd('MODE_SHOP')">Coi Quan</button>
+    <button class='stop' onclick="cmd('MODE_HOME')">O Nha</button>
+  </div>
+
+  <div class='row'>
+    <button class='go' onclick="cmd('LIGHT_ON')">Bat Den</button>
+    <button class='stop' onclick="cmd('LIGHT_OFF')">Tat Den</button>
+    <button class='go' onclick="cmd('PUMP_ON')">Bat Bom</button>
+    <button class='stop' onclick="cmd('PUMP_OFF')">Tat Bom</button>
+  </div>
+
+  <div class='row'>
+    <button class='talk' onpointerdown='startTalk(this)' onpointerup='stopTalk(this)' onpointercancel='stopTalk(this)' onpointerleave='stopTalk(this)'>Giu de noi (Bo dam)</button>
+  </div>
+  <div id='talkst'></div>
+
+  <div class='row'>
+    <input id='song' placeholder='Ten bai hat...' style='flex:1;min-width:140px'>
+    <button class='go' onclick='play()'>Nghe nhac</button>
+    <button class='stop' onclick="cmd('STOP_MUSIC')">Dung nhac</button>
+  </div>
+
+  <div class='row'>
+    <button onclick="cmd('VOL_DOWN')">Loa -</button>
+    <button onclick="cmd('VOL_UP')">Loa +</button>
+    <button onclick="cmd('WAKE_SURI')">Goi Suri</button>
+    <button class='stop' onclick="if(confirm('Cho Suri ngu dong tu xa?'))cmd('SLEEP_NOW')">Ngu Dong</button>
+  </div>
+</div>
+
+<script>
+const ridEl=document.getElementById('rid'), rpinEl=document.getElementById('rpin');
+const cam=document.getElementById('cam'), stEl=document.getElementById('st');
+if(!ridEl.value && localStorage.getItem('suri_id')) ridEl.value=localStorage.getItem('suri_id');
+if(!rpinEl.value && localStorage.getItem('suri_pin')) rpinEl.value=localStorage.getItem('suri_pin');
+let active=false, timer=null, heldCmd='';
+document.addEventListener('contextmenu',e=>e.preventDefault());
+document.addEventListener('selectstart',e=>{if(e.target.tagName!=='INPUT')e.preventDefault();});
+function connectCam(){
+  const id=ridEl.value.trim(), pin=rpinEl.value.trim();
+  if(!id||!pin){stEl.textContent='Vui long nhap du Ma Robot va PIN';return;}
+  localStorage.setItem('suri_id',id); localStorage.setItem('suri_pin',pin);
+  document.getElementById('panel').style.display='block';
+  active=true; stEl.textContent='Dang ket noi toi '+id+'...';
+  loadNext();
+}
+function loadNext(){
+  if(!active)return;
+  const id=encodeURIComponent(ridEl.value.trim()), pin=encodeURIComponent(rpinEl.value.trim());
+  cam.src='/cam/frame?id='+id+'&pin='+pin+'&t='+Date.now();
+}
+cam.onload=()=>{
+  document.getElementById('logincard').style.display='none';
+  document.getElementById('topbar').style.display='flex';
+  document.getElementById('topinfo').textContent='Dang xem: '+ridEl.value.trim();
+  stEl.textContent='Ket noi on dinh';
+  clearTimeout(timer); timer=setTimeout(loadNext,70);
+};
+cam.onerror=async()=>{
+  if(!active)return;
+  const id=encodeURIComponent(ridEl.value.trim()), pin=encodeURIComponent(rpinEl.value.trim());
+  let delay=1200;
+  try{
+    const r=await fetch('/cam/frame?id='+id+'&pin='+pin+'&check=1',{method:'GET'});
+    if(r.status===403){
+      stEl.textContent='Sai ma PIN! Vui long nhap lai.';
+      document.getElementById('logincard').style.display='block';
+      delay=3000;
+    }else if(r.status===404){
+      stEl.textContent='Robot chua online (kiem tra nguon/Wi-Fi).';
+      delay=2000;
+    }else{
+      stEl.textContent='Dang cho Suri gui hinh...';
+    }
+  }catch(e){
+    stEl.textContent='Mat ket noi toi server...';
+  }
+  clearTimeout(timer); timer=setTimeout(loadNext,delay);
+};
+function cmd(c){
+  const id=encodeURIComponent(ridEl.value.trim()), pin=encodeURIComponent(rpinEl.value.trim());
+  fetch('/cam/cmd?id='+id+'&pin='+pin+'&c='+encodeURIComponent(c)).catch(()=>{});
+}
+function hold(c,el){if(heldCmd===c)return;heldCmd=c;if(el)el.classList.add('held');cmd(c);}
+function rel(el){if(el)el.classList.remove('held');if(heldCmd){heldCmd='';cmd('STOP');}}
+function relAll(){heldCmd='';document.querySelectorAll('.held').forEach(e=>e.classList.remove('held'));cmd('STOP');}
+function play(){
+  const q=document.getElementById('song').value.trim(); if(!q)return;
+  const id=encodeURIComponent(ridEl.value.trim()), pin=encodeURIComponent(rpinEl.value.trim());
+  fetch('/cam/cmd?id='+id+'&pin='+pin+'&c=PLAY_MUSIC&q='+encodeURIComponent(q)).catch(()=>{});
+}
+let micStream=null, rec=null, recChunks=[], recStart=0, talking=false;
+async function startTalk(el){
+  if(talking)return; talking=true; if(el)el.classList.add('held');
+  const st=document.getElementById('talkst');
+  try{
+    if(!micStream) micStream=await navigator.mediaDevices.getUserMedia({audio:true});
+    if(!talking)return;
+    const mime=['audio/mp4','audio/webm;codecs=opus','audio/webm','audio/ogg'].find(t=>window.MediaRecorder&&MediaRecorder.isTypeSupported(t))||'';
+    rec=mime?new MediaRecorder(micStream,{mimeType:mime}):new MediaRecorder(micStream);
+    recChunks=[]; recStart=Date.now();
+    rec.ondataavailable=e=>{if(e.data&&e.data.size>0)recChunks.push(e.data);};
+    rec.onstop=async()=>{
+      const dur=Date.now()-recStart;
+      if(dur<250||recChunks.length===0){st.textContent='Giu lau hon 1 chut de noi nha!';return;}
+      const blob=new Blob(recChunks,{type:rec.mimeType||'audio/webm'});
+      st.textContent='Dang gui giong noi toi Suri...';
+      const id=encodeURIComponent(ridEl.value.trim()), pin=encodeURIComponent(rpinEl.value.trim());
+      try{
+        const r=await fetch('/cam/talk?id='+id+'&pin='+pin,{method:'POST',body:blob});
+        st.textContent=r.ok?'Da gui! Suri dang phat ra loa.':'Loi gui giong noi ('+r.status+')';
+      }catch(e){st.textContent='Mat ket noi khi gui giong noi';}
+    };
+    rec.start();
+    st.textContent='Dang thu am... Tha tay ra de gui!';
+  }catch(e){talking=false;if(el)el.classList.remove('held');st.textContent='Khong mo duoc Micro trinh duyet';}
+}
+function stopTalk(el){
+  if(!talking)return; talking=false; if(el)el.classList.remove('held');
+  if(rec&&rec.state!=='inactive') rec.stop();
+}
+if(ridEl.value && rpinEl.value) connectCam();
+</script></body></html>"""
+    html = html.replace("__ID__", safe_id).replace("__PIN__", safe_pin)
+    return HTMLResponse(html)
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "5556"))
+    uvicorn.run(app, host="0.0.0.0", port=port)
