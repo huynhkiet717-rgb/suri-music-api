@@ -1,12 +1,14 @@
 import asyncio
 import html as html_lib
+import json
 import os
 import shutil
 import subprocess
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List
+from typing import Dict, List, Optional
+from urllib.parse import quote
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -17,8 +19,131 @@ app = FastAPI(title="Suri Music & Remote Cam API")
 REMOTE_DEVICES: Dict[str, dict] = {}
 VOICE_CLIPS: Dict[str, dict] = {}
 
+BINDINGS_FILE = "zalo_bindings.json"
+ZALO_BINDINGS: Dict[str, str] = {}
+
 DEVICE_TTL_SEC = 24 * 3600.0  # Don thiet bi offline qua 24 gio
 VOICE_TTL_SEC = 120.0
+
+
+def load_local_bindings() -> None:
+    global ZALO_BINDINGS
+    if not os.path.exists(BINDINGS_FILE):
+        return
+    try:
+        with open(BINDINGS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, dict):
+                ZALO_BINDINGS = {str(k).strip().lower(): str(v).strip() for k, v in data.items()}
+    except Exception:
+        pass
+
+
+def save_local_bindings() -> None:
+    try:
+        with open(BINDINGS_FILE, "w", encoding="utf-8") as f:
+            json.dump(ZALO_BINDINGS, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+load_local_bindings()
+
+
+def supabase_config() -> Optional[tuple]:
+    url = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
+    key = os.environ.get("SUPABASE_KEY", "").strip()
+    if url and key:
+        return url, key
+    return None
+
+
+def db_set_binding_sync(device_id: str, chat_id: str) -> str:
+    dev = device_id.strip().lower()
+    cid = chat_id.strip()
+    ZALO_BINDINGS[dev] = cid
+    save_local_bindings()
+
+    sb = supabase_config()
+    if sb:
+        try:
+            import requests
+
+            sb_url, sb_key = sb
+            headers = {
+                "apikey": sb_key,
+                "Authorization": f"Bearer {sb_key}",
+                "Content-Type": "application/json",
+                "Prefer": "resolution=merge-duplicates",
+            }
+            payload = {
+                "device_id": dev,
+                "chat_id": cid,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+            r = requests.post(
+                f"{sb_url}/rest/v1/zalo_bindings?on_conflict=device_id",
+                headers=headers,
+                json=payload,
+                timeout=10,
+            )
+            if r.ok:
+                return "supabase"
+        except Exception:
+            pass
+    return "json"
+
+
+def db_get_binding_sync(device_id: str) -> Optional[str]:
+    dev = device_id.strip().lower()
+    sb = supabase_config()
+    if sb:
+        try:
+            import requests
+
+            sb_url, sb_key = sb
+            headers = {"apikey": sb_key, "Authorization": f"Bearer {sb_key}"}
+            r = requests.get(
+                f"{sb_url}/rest/v1/zalo_bindings?device_id=eq.{quote(dev, safe='')}&select=chat_id",
+                headers=headers,
+                timeout=10,
+            )
+            if r.ok:
+                rows = r.json()
+                if rows and isinstance(rows, list) and rows[0].get("chat_id"):
+                    cid = str(rows[0]["chat_id"]).strip()
+                    ZALO_BINDINGS[dev] = cid
+                    return cid
+        except Exception:
+            pass
+    return ZALO_BINDINGS.get(dev)
+
+
+def db_delete_binding_sync(device_id: str, chat_id: str) -> bool:
+    dev = device_id.strip().lower()
+    cid = chat_id.strip()
+    existing = db_get_binding_sync(dev)
+    if existing != cid:
+        return False
+
+    ZALO_BINDINGS.pop(dev, None)
+    save_local_bindings()
+
+    sb = supabase_config()
+    if sb:
+        try:
+            import requests
+
+            sb_url, sb_key = sb
+            headers = {"apikey": sb_key, "Authorization": f"Bearer {sb_key}"}
+            requests.delete(
+                f"{sb_url}/rest/v1/zalo_bindings?device_id=eq.{quote(dev, safe='')}&chat_id=eq.{quote(cid, safe='')}",
+                headers=headers,
+                timeout=10,
+            )
+        except Exception:
+            pass
+    return True
 
 
 def cleanup_stale_data() -> None:
@@ -139,10 +264,24 @@ def send_zalo_photo_sync(token: str, chat_id: str, img_bytes: bytes, caption: st
     return {"ok": r.ok, "status": r.status_code, "zalo": r.text}
 
 
+def send_zalo_text_sync(token: str, chat_id: str, text: str) -> dict:
+    import requests
+
+    url = f"https://bot-api.zaloplatforms.com/bot{token}/sendMessage"
+    r = requests.post(url, json={"chat_id": chat_id, "text": text}, timeout=15)
+    return {"ok": r.ok, "status": r.status_code, "zalo": r.text}
+
+
 @app.get("/")
 async def root():
     cleanup_stale_data()
-    return {"status": "ok", "service": "suri-music-api", "devices": len(REMOTE_DEVICES)}
+    return {
+        "status": "ok",
+        "service": "suri-music-api",
+        "devices": len(REMOTE_DEVICES),
+        "zalo_bindings": len(ZALO_BINDINGS),
+        "storage": "supabase" if supabase_config() else "json",
+    }
 
 
 @app.get("/play")
@@ -185,10 +324,10 @@ async def play_music(q: str = Query(..., min_length=1)):
 
     first_chunk = await proc.stdout.read(4096)
     if not first_chunk and not is_url:
-        # Fallback sang YouTube neu SoundCloud khong doc duoc luong ffmpeg tren Render
         try:
             proc.kill()
-        except ProcessLookupError:
+            await proc.wait()
+        except Exception:
             pass
         try:
             yt_url = await asyncio.to_thread(resolve_audio_stream_url, f"ytsearch1:{q_clean}")
@@ -206,7 +345,8 @@ async def play_music(q: str = Query(..., min_length=1)):
         if proc.returncode is None:
             try:
                 proc.kill()
-            except ProcessLookupError:
+                await proc.wait()
+            except Exception:
                 pass
         raise HTTPException(status_code=502, detail="Khong doc duoc luong nhac")
 
@@ -222,10 +362,103 @@ async def play_music(q: str = Query(..., min_length=1)):
             if proc.returncode is None:
                 try:
                     proc.kill()
-                except ProcessLookupError:
+                    await proc.wait()
+                except Exception:
                     pass
 
     return StreamingResponse(iter_mp3(), media_type="audio/mpeg")
+
+
+@app.post("/zalo-webhook")
+async def zalo_webhook(request: Request):
+    secret_env = os.environ.get("ZALO_WEBHOOK_SECRET", "").strip()
+    if secret_env:
+        header_secret = request.headers.get("X-Bot-Api-Secret-Token", "").strip()
+        if header_secret != secret_env:
+            raise HTTPException(status_code=403, detail="Sai secret token")
+
+    try:
+        payload = await request.json()
+    except Exception:
+        return {"ok": True}
+
+    msg = payload.get("message") or (payload.get("result") or {}).get("message") or {}
+    text = str(msg.get("text") or "").strip()
+    chat_obj = msg.get("chat") or {}
+    from_obj = msg.get("from") or {}
+    chat_id = str(chat_obj.get("id") or from_obj.get("id") or "").strip()
+
+    if not chat_id or not text:
+        return {"ok": True}
+
+    token = os.environ.get("ZALO_BOT_TOKEN", "").strip()
+    parts = text.split()
+    cmd = parts[0].upper()
+
+    if cmd in ("KETNOI", "CONNECT", "LIENKET") and len(parts) >= 2:
+        dev_id = parts[1].strip().lower()
+        storage = await asyncio.to_thread(db_set_binding_sync, dev_id, chat_id)
+        reply = f"Da ket noi thanh cong robot {dev_id} voi Zalo nay! (luu: {storage})"
+    elif cmd == "HUY" and len(parts) >= 2:
+        dev_id = parts[1].strip().lower()
+        removed = await asyncio.to_thread(db_delete_binding_sync, dev_id, chat_id)
+        reply = (
+            f"Da huy ket noi robot {dev_id}."
+            if removed
+            else f"Khong tim thay lien ket giua {dev_id} va Zalo nay."
+        )
+    elif cmd == "ID":
+        reply = f"Chat ID cua ban la: {chat_id}"
+    else:
+        reply = (
+            "Cu phap ket noi robot Suri:\n"
+            "- Nhan: KETNOI suri-4780b8\n"
+            "- Huy: HUY suri-4780b8\n"
+            "- Xem ID: ID"
+        )
+
+    if token:
+        try:
+            await asyncio.to_thread(send_zalo_text_sync, token, chat_id, reply)
+        except Exception:
+            pass
+    return {"ok": True}
+
+
+@app.post("/alert-photo")
+async def alert_photo(request: Request, id: str = Query("", max_length=64)):
+    token = os.environ.get("ZALO_BOT_TOKEN", "").strip()
+    if not token:
+        return {"ok": False, "error": "Chua cau hinh ZALO_BOT_TOKEN"}
+
+    dev_id = id.strip().lower()
+    chat_id = ""
+    target_source = "default"
+    if dev_id:
+        found = await asyncio.to_thread(db_get_binding_sync, dev_id)
+        if found:
+            chat_id = found
+            target_source = "binding"
+    if not chat_id:
+        chat_id = os.environ.get("ZALO_CHAT_ID", "").strip()
+
+    if not chat_id:
+        return {"ok": False, "error": "Chua co chat_id cho robot nay"}
+
+    img_bytes = await request.body()
+    if not img_bytes:
+        return {"ok": False, "error": "Khong co du lieu anh"}
+
+    vn_time = datetime.now(timezone(timedelta(hours=7))).strftime("%H:%M:%S %d/%m/%Y")
+    caption = request.query_params.get("msg") or f"Suri phát hiện có người lúc {vn_time}"
+
+    try:
+        res = await asyncio.to_thread(send_zalo_photo_sync, token, chat_id, img_bytes, caption)
+        res["device_id"] = dev_id or "default"
+        res["target_source"] = target_source
+        return res
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
 
 
 @app.get("/cam/poll")
@@ -331,26 +564,6 @@ async def cam_voice(cid: str):
     return Response(content=clip["data"], media_type="audio/mpeg")
 
 
-@app.post("/alert-photo")
-async def alert_photo(request: Request):
-    token = os.environ.get("ZALO_BOT_TOKEN", "").strip()
-    chat_id = os.environ.get("ZALO_CHAT_ID", "").strip()
-    if not token or not chat_id:
-        return {"ok": False, "error": "Chua cau hinh ZALO_BOT_TOKEN/ZALO_CHAT_ID"}
-
-    img_bytes = await request.body()
-    if not img_bytes:
-        return {"ok": False, "error": "Khong co du lieu anh"}
-
-    vn_time = datetime.now(timezone(timedelta(hours=7))).strftime("%H:%M:%S %d/%m/%Y")
-    caption = request.query_params.get("msg") or f"Suri phát hiện có người lúc {vn_time}"
-
-    try:
-        return await asyncio.to_thread(send_zalo_photo_sync, token, chat_id, img_bytes, caption)
-    except Exception as e:
-        return {"ok": False, "error": str(e)}
-
-
 @app.get("/watch", response_class=HTMLResponse)
 async def watch_page(id: str = "", pin: str = ""):
     safe_id = html_lib.escape(id.strip(), quote=True)
@@ -410,139 +623,4 @@ img{width:100%;border-radius:10px;background:#000;min-height:220px;object-fit:co
     <button onclick="cmd('HEAD_LEFT')">Dau Trai</button>
     <button onclick="cmd('HEAD_CENTER')">Nhin Thang</button>
     <button onclick="cmd('HEAD_RIGHT')">Dau Phai</button>
-    <button onclick="cmd('HEAD_NOD')">Gat Dau</button>
-  </div>
-
-  <div class='row'>
-    <button class='zalo' onclick="cmd('SNAP_ZALO')">Chup gui Zalo</button>
-    <button class='go' onclick="cmd('GUARD_ON')">Trong Nha</button>
-    <button onclick="cmd('MODE_SHOP')">Coi Quan</button>
-    <button class='stop' onclick="cmd('MODE_HOME')">O Nha</button>
-  </div>
-
-  <div class='row'>
-    <button class='go' onclick="cmd('LIGHT_ON')">Bat Den</button>
-    <button class='stop' onclick="cmd('LIGHT_OFF')">Tat Den</button>
-    <button class='go' onclick="cmd('PUMP_ON')">Bat Bom</button>
-    <button class='stop' onclick="cmd('PUMP_OFF')">Tat Bom</button>
-  </div>
-
-  <div class='row'>
-    <button class='talk' onpointerdown='startTalk(this)' onpointerup='stopTalk(this)' onpointercancel='stopTalk(this)' onpointerleave='stopTalk(this)'>Giu de noi (Bo dam)</button>
-  </div>
-  <div id='talkst'></div>
-
-  <div class='row'>
-    <input id='song' placeholder='Ten bai hat...' style='flex:1;min-width:140px'>
-    <button class='go' onclick='play()'>Nghe nhac</button>
-    <button class='stop' onclick="cmd('STOP_MUSIC')">Dung nhac</button>
-  </div>
-
-  <div class='row'>
-    <button onclick="cmd('VOL_DOWN')">Loa -</button>
-    <button onclick="cmd('VOL_UP')">Loa +</button>
-    <button onclick="cmd('WAKE_SURI')">Goi Suri</button>
-    <button class='stop' onclick="if(confirm('Cho Suri ngu dong tu xa?'))cmd('SLEEP_NOW')">Ngu Dong</button>
-  </div>
-</div>
-
-<script>
-const ridEl=document.getElementById('rid'), rpinEl=document.getElementById('rpin');
-const cam=document.getElementById('cam'), stEl=document.getElementById('st');
-if(!ridEl.value && localStorage.getItem('suri_id')) ridEl.value=localStorage.getItem('suri_id');
-if(!rpinEl.value && localStorage.getItem('suri_pin')) rpinEl.value=localStorage.getItem('suri_pin');
-let active=false, timer=null, heldCmd='';
-document.addEventListener('contextmenu',e=>e.preventDefault());
-document.addEventListener('selectstart',e=>{if(e.target.tagName!=='INPUT')e.preventDefault();});
-function connectCam(){
-  const id=ridEl.value.trim(), pin=rpinEl.value.trim();
-  if(!id||!pin){stEl.textContent='Vui long nhap du Ma Robot va PIN';return;}
-  localStorage.setItem('suri_id',id); localStorage.setItem('suri_pin',pin);
-  document.getElementById('panel').style.display='block';
-  active=true; stEl.textContent='Dang ket noi toi '+id+'...';
-  loadNext();
-}
-function loadNext(){
-  if(!active)return;
-  const id=encodeURIComponent(ridEl.value.trim()), pin=encodeURIComponent(rpinEl.value.trim());
-  cam.src='/cam/frame?id='+id+'&pin='+pin+'&t='+Date.now();
-}
-cam.onload=()=>{
-  document.getElementById('logincard').style.display='none';
-  document.getElementById('topbar').style.display='flex';
-  document.getElementById('topinfo').textContent='Dang xem: '+ridEl.value.trim();
-  stEl.textContent='Ket noi on dinh';
-  clearTimeout(timer); timer=setTimeout(loadNext,70);
-};
-cam.onerror=async()=>{
-  if(!active)return;
-  const id=encodeURIComponent(ridEl.value.trim()), pin=encodeURIComponent(rpinEl.value.trim());
-  let delay=1200;
-  try{
-    const r=await fetch('/cam/frame?id='+id+'&pin='+pin+'&check=1',{method:'GET'});
-    if(r.status===403){
-      stEl.textContent='Sai ma PIN! Vui long nhap lai.';
-      document.getElementById('logincard').style.display='block';
-      delay=3000;
-    }else if(r.status===404){
-      stEl.textContent='Robot chua online (kiem tra nguon/Wi-Fi).';
-      delay=2000;
-    }else{
-      stEl.textContent='Dang cho Suri gui hinh...';
-    }
-  }catch(e){
-    stEl.textContent='Mat ket noi toi server...';
-  }
-  clearTimeout(timer); timer=setTimeout(loadNext,delay);
-};
-function cmd(c){
-  const id=encodeURIComponent(ridEl.value.trim()), pin=encodeURIComponent(rpinEl.value.trim());
-  fetch('/cam/cmd?id='+id+'&pin='+pin+'&c='+encodeURIComponent(c)).catch(()=>{});
-}
-function hold(c,el){if(heldCmd===c)return;heldCmd=c;if(el)el.classList.add('held');cmd(c);}
-function rel(el){if(el)el.classList.remove('held');if(heldCmd){heldCmd='';cmd('STOP');}}
-function relAll(){heldCmd='';document.querySelectorAll('.held').forEach(e=>e.classList.remove('held'));cmd('STOP');}
-function play(){
-  const q=document.getElementById('song').value.trim(); if(!q)return;
-  const id=encodeURIComponent(ridEl.value.trim()), pin=encodeURIComponent(rpinEl.value.trim());
-  fetch('/cam/cmd?id='+id+'&pin='+pin+'&c=PLAY_MUSIC&q='+encodeURIComponent(q)).catch(()=>{});
-}
-let micStream=null, rec=null, recChunks=[], recStart=0, talking=false;
-async function startTalk(el){
-  if(talking)return; talking=true; if(el)el.classList.add('held');
-  const st=document.getElementById('talkst');
-  try{
-    if(!micStream) micStream=await navigator.mediaDevices.getUserMedia({audio:true});
-    if(!talking)return;
-    const mime=['audio/mp4','audio/webm;codecs=opus','audio/webm','audio/ogg'].find(t=>window.MediaRecorder&&MediaRecorder.isTypeSupported(t))||'';
-    rec=mime?new MediaRecorder(micStream,{mimeType:mime}):new MediaRecorder(micStream);
-    recChunks=[]; recStart=Date.now();
-    rec.ondataavailable=e=>{if(e.data&&e.data.size>0)recChunks.push(e.data);};
-    rec.onstop=async()=>{
-      const dur=Date.now()-recStart;
-      if(dur<250||recChunks.length===0){st.textContent='Giu lau hon 1 chut de noi nha!';return;}
-      const blob=new Blob(recChunks,{type:rec.mimeType||'audio/webm'});
-      st.textContent='Dang gui giong noi toi Suri...';
-      const id=encodeURIComponent(ridEl.value.trim()), pin=encodeURIComponent(rpinEl.value.trim());
-      try{
-        const r=await fetch('/cam/talk?id='+id+'&pin='+pin,{method:'POST',body:blob});
-        st.textContent=r.ok?'Da gui! Suri dang phat ra loa.':'Loi gui giong noi ('+r.status+')';
-      }catch(e){st.textContent='Mat ket noi khi gui giong noi';}
-    };
-    rec.start();
-    st.textContent='Dang thu am... Tha tay ra de gui!';
-  }catch(e){talking=false;if(el)el.classList.remove('held');st.textContent='Khong mo duoc Micro trinh duyet';}
-}
-function stopTalk(el){
-  if(!talking)return; talking=false; if(el)el.classList.remove('held');
-  if(rec&&rec.state!=='inactive') rec.stop();
-}
-if(ridEl.value && rpinEl.value) connectCam();
-</script></body></html>"""
-    html = html.replace("__ID__", safe_id).replace("__PIN__", safe_pin)
-    return HTMLResponse(html)
-
-
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", "5556"))
-    uvicorn.run(app, host="0.0.0.0", port=port)
+    <button onclick="
