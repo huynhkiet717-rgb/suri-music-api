@@ -93,7 +93,12 @@ def convert_audio_to_mp3(raw_bytes: bytes) -> bytes:
 def resolve_audio_stream_url(query: str) -> str:
     q = query.strip()
     is_url = q.startswith("http://") or q.startswith("https://")
-    targets = [q] if is_url else [f"ytsearch1:{q}", f"scsearch1:{q}"]
+    is_search_prefix = q.startswith("scsearch1:") or q.startswith("ytsearch1:")
+    if is_url or is_search_prefix:
+        targets = [q]
+    else:
+        targets = [f"scsearch1:{q}", f"ytsearch1:{q}"]
+
     last_err = "No stream URL found"
     for target in targets:
         cmd = [
@@ -101,17 +106,26 @@ def resolve_audio_stream_url(query: str) -> str:
             "--no-playlist",
             "--no-warnings",
             "--no-check-certificates",
-            "--extractor-args",
-            "youtube:player_client=android,ios,tv_embedded,web",
             "-f",
             "bestaudio/best",
             "-g",
             target,
         ]
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
-        if proc.returncode == 0 and proc.stdout.strip():
-            return proc.stdout.strip().splitlines()[0].strip()
-        last_err = proc.stderr.strip() or last_err
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=15,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.strip().splitlines()[0].strip()
+            last_err = proc.stderr.strip() or f"{target} returned empty output"
+        except subprocess.TimeoutExpired:
+            last_err = f"{target} timed out after 15s"
+        except Exception as e:
+            last_err = f"{target} error: {e}"
     raise RuntimeError(last_err)
 
 
@@ -171,14 +185,14 @@ async def play_music(q: str = Query(..., min_length=1)):
 
     first_chunk = await proc.stdout.read(4096)
     if not first_chunk and not is_url:
-        # Fallback sang SoundCloud neu YouTube chan luong ffmpeg tren Render
+        # Fallback sang YouTube neu SoundCloud khong doc duoc luong ffmpeg tren Render
         try:
             proc.kill()
         except ProcessLookupError:
             pass
         try:
-            sc_url = await asyncio.to_thread(resolve_audio_stream_url, f"scsearch1:{q_clean}")
-            ffmpeg_cmd[ffmpeg_cmd.index("-i") + 1] = sc_url
+            yt_url = await asyncio.to_thread(resolve_audio_stream_url, f"ytsearch1:{q_clean}")
+            ffmpeg_cmd[ffmpeg_cmd.index("-i") + 1] = yt_url
             proc = await asyncio.create_subprocess_exec(
                 *ffmpeg_cmd,
                 stdout=asyncio.subprocess.PIPE,
